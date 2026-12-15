@@ -1,0 +1,93 @@
+
+      
+name: build
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Crear proyecto Android
+        run: |
+          ls -la
+
+          python3 -c "
+          import os
+          import zipfile
+
+          zip_name = 'ASCEND-APK.zip'
+
+          if not os.path.exists(zip_name):
+              raise FileNotFoundError(
+                  f'No se encontró {zip_name} en {os.getcwd()}'
+              )
+
+          os.makedirs('android_project', exist_ok=True)
+
+          with zipfile.ZipFile(zip_name, 'r') as z:
+              z.extractall('android_project')
+
+          print('ZIP extraído correctamente.')
+          "
+
+      - name: Verificar proyecto Android
+        run: |
+          echo "Buscando archivos del proyecto..."
+
+          find android_project -maxdepth 5 \
+            \( -name "gradlew" \
+            -o -name "settings.gradle" \
+            -o -name "settings.gradle.kts" \
+            -o -name "build.gradle" \
+            -o -name "build.gradle.kts" \) \
+            -print
+
+      - name: Compilar APK
+        run: |
+          GRADLEW=$(find android_project -type f -name gradlew -print -quit)
+
+          if [ -z "$GRADLEW" ]; then
+            echo "ERROR: No se encontró gradlew."
+            echo "Contenido del proyecto:"
+            find android_project -maxdepth 6 -type f | head -150
+            exit 1
+          fi
+
+          PROJECT_DIR=$(dirname "$GRADLEW")
+
+          echo "Proyecto encontrado en: $PROJECT_DIR"
+
+          chmod +x "$GRADLEW"
+
+          cd "$PROJECT_DIR"
+
+          ./gradlew assembleDebug
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug-apk
+          path: android_project/**/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
