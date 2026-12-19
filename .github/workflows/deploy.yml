@@ -1,0 +1,66 @@
+name: Deploy ASCEND to GitHub Pages
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Preparar sitio (encuentra ASCEND.html solo)
+        run: |
+          set -e
+          mkdir -p _site _unzipped
+
+          # Si subiste el ZIP sin descomprimir, lo abre automaticamente
+          find . -maxdepth 3 -type f -iname "*.zip" -not -path "./.git/*" -not -path "./_site/*" -not -path "./_unzipped/*" | while read -r z; do
+            unzip -o -q "$z" -d _unzipped
+          done
+
+          EXCL='-not -path ./.git/* -not -path ./.github/* -not -path ./_site/*'
+
+          # 1) ASCEND.html exacto  2) ASCEND*.html  3) index.html  4) cualquier .html
+          FILE=$(find . -type f -iname "ascend.html" $EXCL | head -n 1)
+          [ -z "$FILE" ] && FILE=$(find . -type f -iname "ascend*.html" $EXCL | sort | head -n 1)
+          [ -z "$FILE" ] && FILE=$(find . -type f -iname "index.html" $EXCL | head -n 1)
+          [ -z "$FILE" ] && FILE=$(find . -type f -iname "*.html" $EXCL | sort | head -n 1)
+
+          if [ -z "$FILE" ]; then
+            echo "::error::No encontre ningun archivo .html en el repositorio."
+            exit 1
+          fi
+          echo "Usando: $FILE"
+
+          # Copia archivos junto al HTML (iconos, manifest, etc.) y deja el HTML como index.html
+          rsync -a --exclude='.git' --exclude='.github' --exclude='_site' --exclude='_unzipped' --exclude='*.zip' "$(dirname "$FILE")"/ _site/
+          cp "$FILE" _site/index.html
+          touch _site/.nojekyll
+
+      - name: Configurar Pages
+        uses: actions/configure-pages@v5
+
+      - name: Subir sitio
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Publicar
+        id: deployment
+        uses: actions/deploy-pages@v4
