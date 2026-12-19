@@ -1,0 +1,242 @@
+name: Build ASCEND APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Descargar el repositorio
+        uses: actions/checkout@v4
+
+      - name: Preparar Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Preparar Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Preparar Android SDK (ya viene instalado en el runner)
+        shell: bash
+        run: |
+          set -eo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKM" ]; then SDKM=$(ls "$SDK"/cmdline-tools/*/bin/sdkmanager | head -n 1); fi
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-34" "build-tools;34.0.0" "platform-tools" || true
+          "$SDKM" --list_installed | head -n 30
+
+      - name: Localizar el HTML (descomprime el ZIP si lo hay)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p _unzipped www
+          shopt -s nullglob
+          for z in ./*.zip; do
+            echo "Descomprimiendo $z"
+            unzip -oq "$z" -d _unzipped
+          done
+          # Prioridad: index.html; si no, el HTML más grande (tu app)
+          CHOSEN=$(find _unzipped . -maxdepth 4 -type f -name 'index.html' \
+            -not -path './node_modules/*' -not -path './android/*' -not -path './www/*' \
+            -not -path './.git/*' 2>/dev/null | head -n 1 || true)
+          if [ -z "$CHOSEN" ]; then
+            CHOSEN=$(find _unzipped . -maxdepth 4 -type f -iname '*.html' \
+              -not -path './node_modules/*' -not -path './android/*' -not -path './www/*' \
+              -not -path './.git/*' -printf '%s %p\n' 2>/dev/null | sort -rn | head -n 1 | cut -d' ' -f2- || true)
+          fi
+          if [ -z "$CHOSEN" ]; then
+            echo "::error::No encontré ningún archivo .html. Sube el HTML o el ZIP a la raíz del repositorio."
+            exit 1
+          fi
+          echo "HTML elegido: $CHOSEN"
+          DIR=$(dirname "$CHOSEN")
+          (cd "$DIR" && tar cf - \
+            --exclude='.git' --exclude='.github' --exclude='node_modules' --exclude='android' \
+            --exclude='www' --exclude='_unzipped' --exclude='package.json' --exclude='package-lock.json' \
+            --exclude='capacitor.config.json' --exclude='*.zip' --exclude='*.yml' --exclude='make_icons.py' .) \
+            | tar xf - -C "$(pwd)/www"
+          if [ "$(basename "$CHOSEN")" != "index.html" ]; then
+            cp "$CHOSEN" www/index.html
+            rm -f "www/$(basename "$CHOSEN")"
+          fi
+          ls -la www | head -n 20
+          test -s www/index.html
+
+      - name: Crear proyecto Capacitor
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > package.json <<'JSON'
+          {
+            "name": "ascend-app",
+            "version": "1.0.0",
+            "private": true,
+            "description": "ASCEND"
+          }
+          JSON
+          npm install --no-audit --no-fund \
+            @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 \
+            @capacitor/app@6 @capacitor/camera@6
+          cat > capacitor.config.json <<'JSON'
+          {
+            "appId": "com.ascend.personalos",
+            "appName": "ASCEND",
+            "webDir": "www",
+            "server": { "androidScheme": "https" },
+            "android": { "allowMixedContent": false }
+          }
+          JSON
+          npx cap add android
+          npx cap sync android
+
+      - name: Permisos de Android (micrófono, cámara, red)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re
+          p = "android/app/src/main/AndroidManifest.xml"
+          s = open(p, encoding="utf-8").read()
+          perms = [
+            "android.permission.INTERNET",
+            "android.permission.RECORD_AUDIO",
+            "android.permission.MODIFY_AUDIO_SETTINGS",
+            "android.permission.CAMERA",
+            "android.permission.VIBRATE",
+            "android.permission.POST_NOTIFICATIONS",
+            "android.permission.READ_MEDIA_IMAGES",
+          ]
+          add = ""
+          for x in perms:
+            if x not in s:
+              add += '    <uses-permission android:name="%s" />\n' % x
+          feats = ""
+          for f in ["android.hardware.camera", "android.hardware.microphone"]:
+            if f not in s:
+              feats += '    <uses-feature android:name="%s" android:required="false" />\n' % f
+          s = s.replace("</manifest>", add + feats + "</manifest>")
+          open(p, "w", encoding="utf-8").write(s)
+          print(s)
+          PY
+          # Más memoria para Gradle (el HTML pesa ~6 MB)
+          echo "org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8" >> android/gradle.properties
+          echo "android.useAndroidX=true" >> android/gradle.properties
+
+      - name: Logo de la app (icono redondeado y adaptable)
+        shell: bash
+        run: |
+          set -eo pipefail
+          ICON=$(find . -maxdepth 4 -type f \( -iname 'icon.png' -o -iname 'logo.png' \) \
+            -not -path './node_modules/*' -not -path './android/*' -not -path './www/*' \
+            -not -path './.git/*' | head -n 1 || true)
+          if [ -z "$ICON" ]; then
+            echo "::warning::No encontré icon.png. Se usará el icono por defecto. Sube icon.png a la raíz del repositorio (o dentro del ZIP)."
+            exit 0
+          fi
+          echo "Logo encontrado: $ICON"
+          python3 -m pip install --quiet pillow || python3 -m pip install --quiet --break-system-packages pillow
+          cat > make_icons.py <<'PYEOF'
+          import sys, os
+          from PIL import Image, ImageDraw, ImageFilter
+
+          src = sys.argv[1]
+          res = sys.argv[2] if len(sys.argv) > 2 else "android/app/src/main/res"
+
+          im = Image.open(src).convert("RGB")
+          w, h = im.size
+          m = min(w, h)
+          left, top = (w - m) // 2, (h - m) // 2
+          im = im.crop((left, top, left + m, top + m)).resize((1024, 1024), Image.LANCZOS)
+
+          def corner(x, y):
+              return im.crop((x, y, x + 24, y + 24)).resize((1, 1), Image.BOX).getpixel((0, 0))
+
+          c = [corner(0, 0), corner(1000, 0), corner(0, 1000), corner(1000, 1000)]
+          avg = tuple(sum(p[i] for p in c) // 4 for i in range(3))
+          hexc = "#%02X%02X%02X" % avg
+
+          def rounded(img, size, radius_ratio):
+              s = img.resize((size, size), Image.LANCZOS).convert("RGBA")
+              big = size * 4
+              mask = Image.new("L", (big, big), 0)
+              ImageDraw.Draw(mask).rounded_rectangle((0, 0, big - 1, big - 1), radius=int(big * radius_ratio), fill=255)
+              s.putalpha(mask.resize((size, size), Image.LANCZOS))
+              return s
+
+          def circle(img, size):
+              s = img.resize((size, size), Image.LANCZOS).convert("RGBA")
+              big = size * 4
+              mask = Image.new("L", (big, big), 0)
+              ImageDraw.Draw(mask).ellipse((0, 0, big - 1, big - 1), fill=255)
+              s.putalpha(mask.resize((size, size), Image.LANCZOS))
+              return s
+
+          def foreground(size):
+              g = Image.new("RGB", (2, 2))
+              g.putpixel((0, 0), c[0]); g.putpixel((1, 0), c[1]); g.putpixel((0, 1), c[2]); g.putpixel((1, 1), c[3])
+              base = g.resize((size, size), Image.BICUBIC).convert("RGBA")
+              inner = int(size * 0.72)
+              logo = im.resize((inner, inner), Image.LANCZOS).convert("RGBA")
+              mask = Image.new("L", (inner, inner), 0)
+              pad = max(2, int(inner * 0.06))
+              ImageDraw.Draw(mask).rectangle((pad, pad, inner - pad, inner - pad), fill=255)
+              mask = mask.filter(ImageFilter.GaussianBlur(max(1, inner * 0.035)))
+              base.paste(logo, ((size - inner) // 2, (size - inner) // 2), mask)
+              return base
+
+          legacy = {"mdpi": 48, "hdpi": 72, "xhdpi": 96, "xxhdpi": 144, "xxxhdpi": 192}
+          for d, s in legacy.items():
+              out = os.path.join(res, "mipmap-" + d)
+              os.makedirs(out, exist_ok=True)
+              rounded(im, s, 0.22).save(os.path.join(out, "ic_launcher.png"))
+              circle(im, s).save(os.path.join(out, "ic_launcher_round.png"))
+              foreground(int(round(s * 108 / 48))).save(os.path.join(out, "ic_launcher_foreground.png"))
+
+          anydpi = os.path.join(res, "mipmap-anydpi-v26")
+          os.makedirs(anydpi, exist_ok=True)
+          xml = ('<?xml version="1.0" encoding="utf-8"?>\n'
+                 '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n'
+                 '    <background android:drawable="@color/ic_launcher_background"/>\n'
+                 '    <foreground android:drawable="@mipmap/ic_launcher_foreground"/>\n'
+                 '</adaptive-icon>\n')
+          for n in ("ic_launcher.xml", "ic_launcher_round.xml"):
+              open(os.path.join(anydpi, n), "w", encoding="utf-8").write(xml)
+
+          vals = os.path.join(res, "values")
+          os.makedirs(vals, exist_ok=True)
+          open(os.path.join(vals, "ic_launcher_background.xml"), "w", encoding="utf-8").write(
+              '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n'
+              '    <color name="ic_launcher_background">%s</color>\n</resources>\n' % hexc)
+          print("Logo aplicado. Color de fondo:", hexc)
+          PYEOF
+          python3 make_icons.py "$ICON" android/app/src/main/res
+
+      - name: Compilar APK
+        shell: bash
+        working-directory: android
+        run: |
+          chmod +x ./gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Subir el APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ASCEND-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30
