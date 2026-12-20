@@ -1,0 +1,107 @@
+name: Build ASCEND APK
+
+on:
+  push:
+    paths:
+      - '**.zip'
+      - '.github/workflows/build-apk.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Descargar el repositorio
+        uses: actions/checkout@v4
+
+      - name: Buscar el ZIP del proyecto
+        id: findzip
+        shell: bash
+        run: |
+          set -e
+          ZIP=""
+          if [ -f "ASCEND.zip" ]; then
+            ZIP="ASCEND.zip"
+          else
+            ZIP="$(find . -maxdepth 3 -type f -iname '*.zip' -not -path './.git/*' | head -n 1)"
+          fi
+          if [ -z "$ZIP" ]; then
+            echo "::error::No se encontro ningun archivo .zip en el repositorio. Sube ASCEND.zip a la raiz."
+            exit 1
+          fi
+          echo "ZIP encontrado: $ZIP"
+          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+
+      - name: Descomprimir el ZIP
+        id: unzip
+        shell: bash
+        run: |
+          set -e
+          rm -rf _src
+          mkdir _src
+          unzip -q "${{ steps.findzip.outputs.zip }}" -d _src
+          SETTINGS="$(find _src -type f \( -name 'settings.gradle' -o -name 'settings.gradle.kts' \) -not -path '*/__MACOSX/*' | head -n 1)"
+          if [ -z "$SETTINGS" ]; then
+            echo "::error::El ZIP no contiene un proyecto Android (falta settings.gradle)."
+            exit 1
+          fi
+          PROJ="$(dirname "$SETTINGS")"
+          echo "Proyecto Android en: $PROJ"
+          echo "proj=$PROJ" >> "$GITHUB_OUTPUT"
+
+      - name: Instalar Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Instalar Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Preparar Android SDK
+        shell: bash
+        run: |
+          SDKM="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDKM" ]; then
+            yes | "$SDKM" --licenses > /dev/null || true
+            "$SDKM" "platforms;android-34" "build-tools;34.0.0" > /dev/null || true
+          fi
+
+      - name: Compilar el APK
+        working-directory: ${{ steps.unzip.outputs.proj }}
+        run: gradle --no-daemon --stacktrace assembleDebug
+
+      - name: Renombrar el APK a ASCEND.apk
+        shell: bash
+        run: |
+          set -e
+          APK="$(find "${{ steps.unzip.outputs.proj }}" -type f -name '*-debug.apk' | head -n 1)"
+          if [ -z "$APK" ]; then
+            echo "::error::No se genero el APK."
+            exit 1
+          fi
+          mkdir -p out
+          cp "$APK" out/ASCEND.apk
+          ls -la out
+
+      - name: Guardar el APK como descarga del workflow
+        uses: actions/upload-artifact@v4
+        with:
+          name: ASCEND-APK
+          path: out/ASCEND.apk
+          if-no-files-found: error
+
+      - name: Publicar el APK en Releases
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-${{ github.run_number }}
+          name: ASCEND APK ${{ github.run_number }}
+          files: out/ASCEND.apk
